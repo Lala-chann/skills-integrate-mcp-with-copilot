@@ -5,11 +5,13 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Cookie, Depends, FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
+import json
 import os
 from pathlib import Path
+import secrets
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
@@ -18,6 +20,23 @@ app = FastAPI(title="Mergington High School API",
 current_dir = Path(__file__).parent
 app.mount("/static", StaticFiles(directory=os.path.join(Path(__file__).parent,
           "static")), name="static")
+
+teachers_path = Path(__file__).parent / "teachers.json"
+sessions = {}
+
+
+def load_teachers():
+    with teachers_path.open("r", encoding="utf-8") as teacher_file:
+        return json.load(teacher_file)
+
+
+def require_teacher(session_id: str | None = Cookie(default=None)):
+    if session_id not in sessions:
+        raise HTTPException(
+            status_code=401,
+            detail="Teacher login required"
+        )
+    return sessions[session_id]
 
 # In-memory activity database
 activities = {
@@ -88,8 +107,51 @@ def get_activities():
     return activities
 
 
+@app.get("/auth/status")
+def auth_status(session_id: str | None = Cookie(default=None)):
+    username = sessions.get(session_id)
+    return {"authenticated": username is not None, "username": username}
+
+
+@app.post("/auth/login")
+def login(username: str, password: str):
+    teachers = load_teachers()["teachers"]
+    if not any(
+        teacher["username"] == username and teacher["password"] == password
+        for teacher in teachers
+    ):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    session_id = secrets.token_urlsafe(32)
+    sessions[session_id] = username
+    response = JSONResponse({
+        "message": f"Logged in as {username}",
+        "username": username
+    })
+    response.set_cookie(
+        key="session_id",
+        value=session_id,
+        httponly=True,
+        samesite="strict"
+    )
+    return response
+
+
+@app.post("/auth/logout")
+def logout(session_id: str | None = Cookie(default=None)):
+    if session_id:
+        sessions.pop(session_id, None)
+    response = JSONResponse({"message": "Logged out"})
+    response.delete_cookie(key="session_id")
+    return response
+
+
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(
+    activity_name: str,
+    email: str,
+    teacher: str = Depends(require_teacher)
+):
     """Sign up a student for an activity"""
     # Validate activity exists
     if activity_name not in activities:
@@ -111,7 +173,11 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(
+    activity_name: str,
+    email: str,
+    teacher: str = Depends(require_teacher)
+):
     """Unregister a student from an activity"""
     # Validate activity exists
     if activity_name not in activities:
